@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Memory Box — Who am I?</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body data-page="bio">
+<main class="both-page">
+  <h1 class="visually-hidden">Who am I?</h1>
+  <div class="both">
+    <section class="who-col" aria-label="Who am I?">
+      <div class="sky-scroll" id="sky-scroll"><div class="sky-field" id="who" aria-live="polite"></div></div>
+      <button type="button" class="reshuffle" id="again" aria-label="Write it again" title="Write it again">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>
+      </button>
+      <div class="who-progress" id="progress" hidden>
+        <div class="bar"><span id="bar"></span></div>
+        <p class="status" id="status"></p>
+      </div>
+    </section>
+    <section class="would-col" id="would-col" aria-label="What would I do?">
+      <section class="sky" aria-live="polite">
+        <div class="cloud big" id="cloud">
+          <h2 class="visually-hidden">What would I do?</h2>
+          <p class="cloud-situation" id="situation"></p>
+          <div class="cloud-answer" id="answer"><p class="cloud-hint">Tell me what’s going on.</p></div>
+          <form class="would-form" id="form">
+            <label for="msg" class="visually-hidden">What's going on?</label>
+            <input id="msg" autocomplete="off" placeholder="Type it here…">
+            <button class="btn" id="send" type="submit">Ask</button>
+          </form>
+          <p class="status" id="ask-status" aria-live="polite"></p>
+        </div>
+      </section>
+      <div id="past" hidden></div><div id="past-wrap" hidden></div>
+    </section>
+  </div>
+  <div id="facts" hidden></div>
+</main>
+<script src="data.js"></script>
+<script src="common.js"></script>
+<script>
+  const readLetters = LETTERS.filter(l => l.text.trim());
+  const me = YOUR_NAME || "the reader";
+  const SAVED = "memorybox-who-v7";
+
+  // Life events the letters mention (uses MILESTONES from "More from your letters" below).
+  function themes(letters) {
+    const out = [];
+    for (const [re, label] of MILESTONES) {
+      const ls = letters.filter(l => re.test(l.text));
+      if (ls.length && !out.some(t => t.label === label)) out.push({ label: label.replace(/^your /, ""), re, letters: ls });
+    }
+    return out.sort((a, b) => b.letters.length - a.letters.length).slice(0, 6);
+  }
+
+  // ================================================================
+  // The paragraph. The model only gets the words and counts, never the letters, so it can't copy them.
+  // ================================================================
+  async function writeParagraph(counts, life) {
+    const words = counts.slice(0, 14).map(c => "- " + c.word + " (said " + (c.times === 1 ? "once" : c.times + " times") + ")").join("\n");
+    const events = life.length ? "\n\nParts of " + me + "'s life the letters mention: " + life.map(t => t.label).join(", ") + "." : "";
+    const system =
+      "These are the words that friends and family used to describe " + me + " in their letters, with how often each was said." +
+      " Write 10 very short lines about who " + me + " is, speaking to " + me + " as \"you\". " +
+      "Each line is one short sentence of 3 to 7 words, on its own line, ending with a period, like: You make people laugh. " +
+      "Use these exact words, especially the ones said most often, and vary how the lines start. " +
+      "Don't mention letters, names, dates or numbers, and don't repeat yourself. Output only the lines.";
+    return askModel(system, words + events, 0.7, 400);
+  }
+  function templateParagraph(counts) {
+    const starts = ["You are ", "You’re so ", "Always ", "So ", "Truly "];
+    return counts.slice(0, 14).map((c, i) => starts[i % starts.length] + c.word + ".").join("\n");
+  }
+
+  // Every describing word (in any form) and life event in the paragraph becomes a hover.
+  function renderWho(text, counts, life) {
+    const box = document.getElementById("who");
+    box.innerHTML = "";
+    // One short line per cloud: give each line an ending so it splits cleanly, and keep the short ones.
+    text = (text || "").split(/\n+/).map(x => x.replace(/^\s*(?:[-•*]|\d+[.)])\s*/, "").trim()).filter(Boolean)
+      .map(x => /[.!?]$/.test(x) ? x : x + ".").join(" ");
+    text = cleanModelText(text).replace(/\*/g, "").replace(/\s*\[[\dA-Z,\s]+\]/g, "");
+    const targets = [];
+    for (const c of counts) for (const f of formsOf(c.word)) targets.push({ f, kind: "word", c });
+    for (const t of life) targets.push({ f: t.label, kind: "life", t });
+    targets.sort((a, b) => b.f.length - a.f.length);
+    const re = targets.length ? new RegExp("\\b(" + targets.map(x => formPattern(x.f)).join("|") + ")\\b", "gi") : null;
+    const find = m => targets.find(x => new RegExp("^" + formPattern(x.f) + "$", "i").test(m));
+    // Every sentence floats in its own cloud.
+    let sentences = text.split(/\n+|(?<=[.!?])\s+/).map(x => x.trim()).filter(Boolean);
+    const short = sentences.filter(x => x.split(/\s+/).length <= 9);
+    if (short.length >= 6) sentences = short;
+    sentences = sentences.slice(0, 10);   // 12 to 15 clouds in all
+    sentences.forEach((para, n) => {
+      const cloud = document.createElement("div");
+      cloud.className = "cloud float";
+      cloud.style.setProperty("--t", (6 + (n * 1.7) % 4).toFixed(1) + "s");
+      cloud.style.setProperty("--d", (-(n * 1.3) % 5).toFixed(1) + "s");
+      cloud.style.setProperty("--tilt", ((n % 2 ? 1 : -1) * (0.6 + (n % 3) * 0.4)).toFixed(1) + "deg");
+      const p = document.createElement("p");
+      let last = 0, m;
+      re && (re.lastIndex = 0);
+      while (re && (m = re.exec(para))) {
+        p.append(para.slice(last, m.index));
+        const x = find(m[1]);
+        if (x && x.kind === "word") {
+          p.append(wordKey(m[1], x.c));
+        } else if (x && x.kind === "life") {
+          const sources = x.t.letters.map(l => {
+            const sent = sentencesOf(l.text).find(s => x.t.re.test(s)) || null;
+            const mm = sent && sent.match(x.t.re);
+            return { letter: l, snippet: sent, mark: mm ? { phrase: wordsOf(mm[0]).join(" ") } : null };
+          });
+          p.append(key(m[1], sources, "Mentioned in " + (x.t.letters.length === 1 ? "1 letter" : x.t.letters.length + " letters")));
+        } else p.append(m[1]);
+        last = re.lastIndex;
+      }
+      p.append(para.slice(last));
+      cloud.appendChild(p);
+      box.appendChild(cloud);
+    });
+    for (const c of FACT_CLOUDS.slice(0, Math.max(3, 14 - sentences.length))) box.appendChild(c);
+    placeClouds();
+  }
+
+  async function run(fresh) {
+    const again = document.getElementById("again");
+    const progress = document.getElementById("progress"), status = document.getElementById("status"), bar = document.getElementById("bar");
+    if (!readLetters.length) { progress.hidden = false; status.textContent = "None of your letters have been read yet."; return; }
+    const counts = countWords(readLetters);
+    const life = themes(readLetters);
+    if (!counts.length) { progress.hidden = false; status.textContent = "Your letters don’t use describing words the page knows yet."; return; }
+    const saved = loadStore(SAVED);
+    const keyNow = readLetters.map(l => l.code + textHash(l.text)).join(",");
+    if (!fresh && saved.text && saved.key === keyNow) { renderWho(saved.text, counts, life); return; }
+    if (!(await modelOnline())) {
+      renderWho(templateParagraph(counts), counts, life);     // still show something true while the model is off
+      if (DEMO) return;
+      progress.hidden = false;
+      status.textContent = "Start Qwen3.5 in Terminal, then click the refresh button in the corner.";
+      return;
+    }
+    again.disabled = true; again.classList.add("spinning");
+    progress.hidden = false;
+    status.textContent = "Writing…";
+    bar.style.width = "40%";
+    try {
+      let text = await writeParagraph(counts, life);
+      if (usedWords(cleanModelText(text), counts).length < 3) text = await writeParagraph(counts, life);
+      if (usedWords(cleanModelText(text), counts).length < 3) text = templateParagraph(counts);
+      saveStore(SAVED, { text, key: keyNow });
+      renderWho(text, counts, life);
+      progress.hidden = true;
+    } catch (err) {
+      status.textContent = err.message;
+    }
+    again.disabled = false; again.classList.remove("spinning");
+  }
+  document.getElementById("again").onclick = () => run(true);
+
+  // ================================================================
+  // More from your letters: straight from the text, no model, and no names of who wrote.
+  // ================================================================
+  function para(...parts) { const p = document.createElement("p"); for (const x of parts) p.append(x); return p; }
+  function frag(...parts) { const f = document.createDocumentFragment(); for (const x of parts) f.append(x); return f; }
+  function list(items) { const out = []; items.forEach((it, k) => { if (k) out.push(k === items.length - 1 ? " and " : ", "); out.push(it); }); return out; }
+  function quoted(text, sources) { return frag("“", key(text, sources), "”"); }
+  function times(n) { return n === 1 ? "once" : n === 2 ? "twice" : n + " times"; }
+  const yearsOf = ls => [...new Set(ls.map(l => l.year).filter(Boolean))].sort();
+  function findIn(ls, re, all) {
+    const out = [];
+    for (const l of ls) {
+      const r = new RegExp(re.source, re.flags.includes("g") ? re.flags : re.flags + "g");
+      let m;
+      while ((m = r.exec(l.text))) { out.push({ letter: l, m }); if (!all) break; }
+    }
+    return out;
+  }
+  const uniq = (arr, f) => { const seen = new Set(); return arr.filter(x => { const k = f(x).toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; }); };
+  const MILESTONES = [
+    [/\bbirthday\b/i, "birthdays"], [/\bmiddle school\b/i, "middle school"], [/\bhigh school\b/i, "high school"],
+    [/\bgraduat\w*/i, "graduating"], [/\bcollege\b|\buniversity\b/i, "college"], [/\bchristmas\b/i, "Christmas"],
+    [/\bthanksgiving\b/i, "Thanksgiving"], [/\bvalentine'?s?\b/i, "Valentine’s Day"], [/\banniversary\b/i, "an anniversary"],
+    [/\bcamp\b/i, "summer camp"], [/\bwedding\b/i, "a wedding"], [/\bnew job|first job\b/i, "a new job"],
+    [/\bmov(?:e|ing) (?:in|out|away)\b|\bnew (?:house|apartment|place|city)\b/i, "a move"], [/\bbaby\b/i, "a baby"],
+    [/\bsick\b|\bhospital\b/i, "being sick"], [/\bstudy abroad|abroad\b/i, "time abroad"], [/\bportfolio\b/i, "your portfolio"],
+    [/\bart school\b/i, "art school"]
+  ];
+  const TERMS = ["my favorite person", "favorite weirdo", "my darling", "darling", "sweetheart", "sweetie", "sweet pea", "honey",
+    "kiddo", "kid", "buddy", "pumpkin", "angel", "bestie", "babe", "bub", "love bug", "princess", "superstar"];
+
+  // Short things from the letters: just the word or phrase itself, each traced to its letters.
+  function factItems(ls) {
+    const items = [], seen = new Set();
+    const add = (text, sources, head) => {
+      const k = text.toLowerCase().trim();
+      if (!k || seen.has(k) || !sources.length) return;
+      seen.add(k);
+      items.push({ text: text.trim(), sources, head });
+    };
+    const n = x => x === 1 ? "1 letter" : x + " letters";
+    // Names they use for you
+    const names = {};
+    for (const l of ls) {
+      const greet = l.recipient || ((l.text.match(/^\s*(?:dear|dearest|hi|hey|hello|to)\s+([A-Za-z][\w' ]{0,20}?)\s*[,!\n]/i) || [])[1] || "");
+      if (greet.trim()) (names[greet.trim()] = names[greet.trim()] || []).push(l);
+    }
+    for (const [nm, ls2] of Object.entries(names)) add(nm, ls2.map(l => source(l, nm, "phrase")), "In " + n(ls2.length));
+    // What they call you
+    for (const term of TERMS) {
+      if ([...seen].some(s => s.includes(term))) continue;
+      const ls2 = ls.filter(l => new RegExp("\\b" + term + "\\b", "i").test(l.text));
+      add(term, ls2.map(l => source(l, term, "phrase")), "In " + n(ls2.length));
+    }
+    // Parts of your life
+    for (const [re, label] of MILESTONES) {
+      const hits = findIn(ls, re);
+      add(label.replace(/^your /, ""), hits.map(h => source(h.letter, h.m[0], "phrase")), "In " + n(new Set(hits.map(h => h.letter)).size));
+    }
+    // What they thank you for, and what they tell you
+    for (const t2 of uniq(findIn(ls, /thank you (?:so much )?for ([^,.!?\n]+)/i, true), x => x.m[1]).slice(0, 5))
+      add(t2.m[1], [source(t2.letter, t2.m[0], "quote")], "From 1 letter");
+    for (const a2 of uniq(findIn(ls, /\byou(?:'re| are| were| had| have| worked| looked| look| always| never| make| made)\s+[^,.!?\n]+/i, true)
+      .filter(a3 => { const w = a3.m[0].split(/\s+/).length; return w >= 4 && w <= 11; }), x => x.m[0]).slice(0, 5))
+      add(a2.m[0], [source(a2.letter, a2.m[0], "quote")], "From 1 letter");
+    // Feelings that come up again and again
+    const proud = findIn(ls, /\bproud\b[^.!?\n]*/i);
+    add("proud of you", proud.map(p => source(p.letter, p.m[0], "quote")), "In " + n(proud.length));
+    const love = findIn(ls, /\blove you\b/i, true);
+    add("love you", love.map(h => source(h.letter, "love you", "phrase")), "Said " + (love.length === 1 ? "once" : love.length + " times"));
+    const miss = findIn(ls, /\bmiss(?:ing)? you\b[^.!?\n]*/i);
+    add("miss you", miss.map(h => source(h.letter, h.m[0], "quote")), "In " + n(miss.length));
+    return items;
+  }
+  // Each short thing becomes a small lilac cloud that floats among the others.
+  const FACT_CLOUDS = factItems(readLetters).map(it => {
+    const c = document.createElement("div");
+    c.className = "cloud float small-float";
+    const p = document.createElement("p");
+    p.append(key(it.text, it.sources, it.head));
+    c.appendChild(p);
+    return c;
+  });
+
+  // Scatter the clouds across the sky without overlapping, each with its own slow drift.
+  function seeded(i) { const x = Math.sin(i * 9301 + 49297) * 233280; return x - Math.floor(x); }
+  function placeClouds() {
+    const sky = document.getElementById("who");
+    const all = [...sky.querySelectorAll(".cloud")];
+    if (!all.length) return;
+    // Each cloud's soft blurred edge and its gentle drift reach past its box, so keep that much clear space around it.
+    const PX = 30, PY = 24;
+    const scroller = document.getElementById("sky-scroll");
+    const W = sky.clientWidth;
+    let H = scroller.clientHeight;
+    const fits = (o, x, y, w, h) => x + w + PX <= o.x - PX || o.x + o.w + PX <= x - PX || y + h + PY <= o.y - PY || o.y + o.h + PY <= y - PY;
+    const attempt = clouds => {
+      const sizes = clouds.map(c => ({ w: c.offsetWidth, h: c.offsetHeight }));
+      // Place the biggest first (they're hardest to fit), but keep a scattered look.
+      const order = clouds.map((c, i) => i).sort((i, j) => sizes[j].w * sizes[j].h - sizes[i].w * sizes[i].h);
+      // Keep clear of the "What would I do?" corner.
+      const wc = document.getElementById("would-col").getBoundingClientRect(), sr = sky.getBoundingClientRect();
+      const corner = { x: wc.left - sr.left, y: wc.top - sr.top, w: wc.width, h: wc.height };
+      const boxes = new Array(clouds.length), placed = wc.width ? [corner] : [];
+      for (const i of order) {
+        const { w, h } = sizes[i];
+        const maxX = W - w - PX / 2, maxY = H - h - PY / 2, minX = PX / 2, minY = PY / 2;
+        if (maxX < minX || maxY < minY) return null;
+        let spot = null;
+        for (let k = 0; k < 500 && !spot; k++) {
+          const x = minX + seeded(i * 601 + k) * (maxX - minX), y = minY + seeded(i * 911 + k + 7) * (maxY - minY);
+          if (placed.every(o => fits(o, x, y, w, h))) spot = { x, y, w, h };
+        }
+        // Random tries missed: sweep the whole sky so any open space is found.
+        for (let y = minY; y <= maxY && !spot; y += 8)
+          for (let x = minX; x <= maxX && !spot; x += 8)
+            if (placed.every(o => fits(o, x, y, w, h))) spot = { x, y, w, h };
+        if (!spot) return null;
+        boxes[i] = spot; placed.push(spot);
+      }
+      return boxes;
+    };
+    // Everything always shows: if the clouds don't fit, the sky gets taller and scrolls.
+    for (const c of all) c.hidden = false;
+    const clouds = all.slice();
+    sky.style.height = H + "px";
+    let boxes = attempt(clouds);
+    for (let k = 0; k < 12 && !boxes; k++) { H = Math.round(H * 1.2); sky.style.height = H + "px"; boxes = attempt(clouds); }
+    if (!boxes) return;
+    clouds.forEach((c, i) => {
+      c.style.left = boxes[i].x + "px";
+      c.style.top = boxes[i].y + "px";
+      c.style.setProperty("--t", (8 + seeded(i + 11) * 6).toFixed(1) + "s");
+      c.style.setProperty("--d", (-seeded(i + 21) * 8).toFixed(1) + "s");
+      c.style.setProperty("--dx", ((seeded(i + 31) - .5) * 14).toFixed(0) + "px");
+      c.style.setProperty("--dy", ((seeded(i + 41) - .5) * 10).toFixed(0) + "px");
+      c.style.setProperty("--tilt", ((seeded(i + 51) - .5) * 3).toFixed(1) + "deg");
+    });
+  }
+  // The handwriting font changes cloud sizes once it loads, so place them again then.
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => placeClouds());
+  let skyTimer = null;
+  window.addEventListener("resize", () => { clearTimeout(skyTimer); skyTimer = setTimeout(placeClouds, 120); });
+  run(false);
+</script>
+<script>
+// ---------- What should I do? (side by side with the clouds) ----------
+(function () {
+  const readLetters = LETTERS.filter(l => l.text.trim());
+  const me = YOUR_NAME || "the reader";
+  const COUNTS = countWords(readLetters);
+  const HISTORY = "memorybox-would-v2";
+  let NOTES = null;
+  let pastItems = loadStore(HISTORY).items || [];
+
+  const SITUATIONS = [
+    "I'm nervous about starting somewhere new",
+    "I had a falling out with a friend",
+    "I'm stuck on a creative project",
+    "I miss home",
+    "I have a big decision to make",
+    "I'm overwhelmed and tired"
+  ];
+  function show(item) {
+    document.getElementById("situation").textContent = "“" + item.situation.replace(/[.?!]+$/, "") + "”";
+    const box = document.getElementById("answer");
+    if (item.picks) {
+      // Online copy: the advice is the letters' own words, each traced to its letter.
+      box.innerHTML = "";
+      const p = document.createElement("p");
+      item.picks.forEach((a, i) => {
+        if (i) p.append(" ");
+        p.append(key(a.about, [{ letter: BY_ID[a.code], snippet: a.about, mark: null }], "From a letter"));
+      });
+      box.appendChild(p);
+    } else renderTraced(item.answer, box, { notes: ADVICE, letters: readLetters });
+    const cloud = document.getElementById("cloud");
+    cloud.classList.remove("arrive"); void cloud.offsetWidth; cloud.classList.add("arrive");
+  }
+  function drawPast() {
+    const box = document.getElementById("past");
+    box.innerHTML = "";
+       // the page fits the window: just the latest answer
+    pastItems.slice(1, 9).forEach(item => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "cloud small";
+      b.textContent = item.situation;
+      b.onclick = () => show(item);
+      box.appendChild(b);
+    });
+  }
+
+  // ---------- Advice the letters actually give (found in the text, no model) ----------
+  const ADVICE_RE = /^(?:remember|don'?t|do not|never|always|be |keep|try|take|stay|believe|follow|trust|make sure|go |let |call|eat|enjoy|have fun|spend|work|listen|know that|promise|stop|slow down|breathe|lean|ask|tell|give|find|hold|focus|chase|dream|smile|laugh)\b|\byou (?:should|can do|can handle|will figure|will be|deserve|have got|'ve got|got this)\b|\bi (?:believe in you|know you can|hope you)\b|\bproud of you\b|\bwhatever happens\b|\bno matter what\b/i;
+  function findAdvice(letters) {
+    const out = [], seen = new Set();
+    for (const l of letters) for (const s of sentencesOf(redacted(l))) {
+      const w = wordsOf(s);
+      if (w.length < 3 || w.length > 30 || !ADVICE_RE.test(s.trim())) continue;
+      const k = w.join(" ");
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push({ about: s.trim(), quote: s.trim(), code: l.code });
+    }
+    return out.slice(0, 50).map((n, i) => ({ ...n, n: i + 1 }));
+  }
+  const ADVICE = findAdvice(readLetters);
+
+  function systemPrompt() {
+    const words = COUNTS.slice(0, 12).map(c => c.word).join(", ");
+    const advice = ADVICE.map(a => a.n + ". " + a.about).join("\n");
+    return "You give " + me + " advice, drawing on letters from friends and family who love " + me + ".\n\n" +
+      (advice ? "Advice and encouragement from the letters, numbered:\n" + advice + "\n\n" : "") +
+      (words ? "Words they use to describe " + me + ": " + words + ".\n\n" : "") +
+      me + " will tell you what's going on. Give short, warm, practical advice for handling it: 2 or 3 short sentences, " +
+      "under 50 words in all, speaking to " + me + " as \"you\". Base it on the advice above, but say it in your own fresh words. " +
+      "Never quote the letters or copy their sentences, and don't mention letters, names or dates.\n\n" +
+      "Mark 2 or 3 short phrases (3 to 6 words each) that carry an idea from the advice above with asterisks, and put the numbers " +
+      "they come from right after, like: *go anyway, even scared* [3]. Output only the advice.";
+  }
+
+  // Keep the advice short and in its own words: no quotation marks, no sentences lifted from the letters, at most 3 sentences.
+  const GRAMS6 = new Set();
+  for (const l of readLetters) { const w = wordsOf(l.text); for (let i = 0; i + 6 <= w.length; i++) GRAMS6.add(w.slice(i, i + 6).join(" ")); }
+  function lifted(sent) {
+    const w = wordsOf(sent.replace(/\[[\d,\s]+\]/g, "").replace(/\*/g, ""));
+    for (let i = 0; i + 6 <= w.length; i++) if (GRAMS6.has(w.slice(i, i + 6).join(" "))) return true;
+    return false;
+  }
+  function concise(text) {
+    text = cleanModelText(text).replace(/[“”"]/g, "").replace(/\s*\n+\s*/g, " ").trim();
+    const sents = text.split(/(?<=[.!?](?:\*)?(?:\s*\[[\d,\s]+\])?)\s+/).map(x => x.trim()).filter(Boolean);
+    const own = sents.filter(x => !lifted(x));
+    return (own.length ? own : sents).slice(0, 3).join(" ");
+  }
+
+  async function ask(situation) {
+    situation = situation.trim();
+    if (!situation) return;
+    const status = document.getElementById("ask-status");
+    const send = document.getElementById("send");
+    document.getElementById("msg").value = situation;
+    send.disabled = true;
+    try {
+      let answer, picks = null;
+      if (DEMO) { picks = offlineAdvice(situation); answer = picks.map(a => a.about).join(" "); }
+      else {
+        if (!(await modelOnline())) throw new Error("Start Qwen3.5 in Terminal (see START HERE), then try again.");
+        status.textContent = "Thinking about what your letters would tell you…";
+        document.getElementById("cloud").classList.add("thinking");
+        answer = concise(await askModel(systemPrompt(), situation, 0.7, 140));
+        if (answer.split(/\s+/).length < 10) answer = concise(await askModel(systemPrompt(), situation, 0.8, 140));
+      }
+      if (!answer) throw new Error("The model didn’t come up with anything. Try again.");
+      const item = picks ? { situation, answer, picks } : { situation, answer };
+      pastItems = [item, ...pastItems.filter(h => h.situation !== situation)].slice(0, 12);
+      saveStore(HISTORY, { items: pastItems });
+      show(item);
+      drawPast();
+      document.getElementById("msg").value = "";
+      status.textContent = "";
+    } catch (err) {
+      status.textContent = err.message;
+    }
+    document.getElementById("cloud").classList.remove("thinking");
+    send.disabled = false;
+  }
+
+  // Online copy, no model: hand back the two pieces of advice from the letters that best match the situation.
+  function offlineAdvice(situation) {
+    const want = new Set(wordsOf(situation).filter(w => !STOP.has(w)).map(stem));
+    const picks = ADVICE.map(a => ({ a, s: wordsOf(a.about).filter(w => want.has(stem(w))).length + Math.random() * 0.6 }))
+      .sort((x, y) => y.s - x.s).slice(0, 2);
+    return picks.map(x => x.a);
+  }
+
+  document.getElementById("form").addEventListener("submit", e => { e.preventDefault(); ask(document.getElementById("msg").value); });
+  // Starts fresh every visit: no earlier answer is shown.
+
+  // "What would I do?" written in a ring around the cloud.
+  (function () {
+    const NS = "http://www.w3.org/2000/svg", cloud = document.getElementById("cloud"), M = 30;
+    const svg = document.createElementNS(NS, "svg");
+    svg.setAttribute("class", "would-ring");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(NS, "path"), text = document.createElementNS(NS, "text"), tp = document.createElementNS(NS, "textPath");
+    path.setAttribute("id", "would-ring-path");
+    path.setAttribute("fill", "none");
+    tp.setAttribute("href", "#would-ring-path");
+    tp.textContent = "What would I do?";
+    // The ring is drawn around twice, so the words can keep circling without ever running off the end.
+    if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      const spin = document.createElementNS(NS, "animate");
+      spin.setAttribute("attributeName", "startOffset");
+      spin.setAttribute("from", "0%"); spin.setAttribute("to", "50%");
+      spin.setAttribute("dur", "45s"); spin.setAttribute("repeatCount", "indefinite");
+      tp.appendChild(spin);
+    }
+    text.appendChild(tp);
+    svg.append(path, text);
+    cloud.appendChild(svg);
+    function draw() {
+      const w = cloud.offsetWidth, h = cloud.offsetHeight;
+      if (!w || !h) return;
+      const W = w + 2 * M, H = h + 2 * M, cx = W / 2, cy = H / 2, rx = w / 2 + 10, ry = h / 2 + 10;
+      svg.setAttribute("width", W); svg.setAttribute("height", H);
+      svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+      // Start at the bottom-left so the words begin on the upper-left as they come round.
+      const loop = " a " + rx + " " + ry + " 0 1 1 " + 2 * rx + " 0 a " + rx + " " + ry + " 0 1 1 " + (-2 * rx) + " 0";
+      path.setAttribute("d", "M " + (cx - rx) + " " + cy + loop + loop);
+    }
+    if (window.ResizeObserver) new ResizeObserver(draw).observe(cloud);
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(draw);
+    draw();
+  })();
+})();
+</script>
+</body>
+</html>

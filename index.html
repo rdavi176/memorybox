@@ -1,0 +1,431 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Memory Box</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body data-page="letters">
+<main class="box-frame" aria-label="Letters and photos">
+  <div class="box-watermark" aria-hidden="true">My Memory Box</div>
+  <div class="pile" id="pile"></div>
+  <button type="button" class="reshuffle" id="reshuffle" aria-label="Spread everything out again" title="Spread everything out again">
+    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>
+  </button>
+  <button type="button" class="box-cover" id="box" aria-label="Open the memory box" hidden>
+    <span class="box-lid"></span>
+    <span class="box-body"></span>
+  </button>
+</main>
+
+<dialog id="detail" class="detail bubble" aria-labelledby="d-title">
+  <button type="button" class="bubble-close" id="close" aria-label="Close">✕</button>
+  <div class="bubble-in">
+    <h2 id="d-title" class="visually-hidden"></h2>
+    <div class="b-photo">
+      <button type="button" class="b-arrow" id="pg-prev" aria-label="Previous page">‹</button>
+      <img id="d-img" alt="">
+      <button type="button" class="b-arrow" id="pg-next" aria-label="Next page">›</button>
+    </div>
+    <div class="b-dots" id="d-dots" aria-hidden="true"></div>
+    <p class="visually-hidden" id="d-page" aria-live="polite"></p>
+    <dl class="b-meta" id="d-meta"></dl>
+    <details class="drop" id="drop-t">
+      <summary>Transcript</summary>
+      <div class="drop-body"><p class="d-text" id="d-text"></p></div>
+    </details>
+    <details class="drop" id="drop-a">
+      <summary>Analysis</summary>
+      <div class="drop-body">
+        <h3 class="drop-sub needs-model">What it says about you</h3>
+        <div id="take"></div>
+        <p class="status left" id="take-status" aria-live="polite"></p>
+        <button type="button" class="btn ghost small" id="take-btn" hidden>Write it again</button>
+        <h3 class="drop-sub">How the handwriting was read</h3>
+        <p class="d-score" id="d-score"></p>
+        <p class="d-text small" id="d-model"></p>
+      </div>
+    </details>
+  </div>
+</dialog>
+
+<dialog id="photo-view" class="photo-view" aria-label="Photo">
+  <div class="dlg-head"><h2 class="visually-hidden">Photo</h2><span></span><button type="button" id="photo-close" aria-label="Close">✕</button></div>
+  <img id="photo-big" alt="">
+</dialog>
+
+<script src="data.js"></script>
+<script src="common.js"></script>
+<script>
+  const ALL = [...LETTERS].sort((a, b) => a.code.length - b.code.length || a.code.localeCompare(b.code));
+  const PHOTOS = (window.EXTRA_PHOTOS || []);
+  const pile = document.getElementById("pile");
+  const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const STORE = "memorybox-pile-v2";   // positions as fractions of the box, so they survive resizing
+  let shown = ALL;                 // the letter details window steps through these
+  const items = [];                // { id, el, kind, letter?, photo? }
+  let placed = {};                 // id -> { x, y, r, z }   (x, y as fractions of the box's width / height)
+
+  // ---------- the pile: letters and photos mixed together ----------
+  // Size letters and photos so they all fit in the box without scrolling (they may overlap a little).
+  let IW = 160;
+  function computeSize() {
+    const W = pile.clientWidth, H = pile.clientHeight, n = Math.max(items.length, 1);
+    let best = 60;
+    for (let cols = 2; cols <= 14; cols++) {
+      const iw = Math.min(230, (W / cols) * 1.05);
+      const ih = iw * 1.38 + 18;
+      const rows = Math.ceil(n / cols);
+      const cellH = rows > 1 ? (H - ih) / (rows - 1) : 0;
+      if (ih <= H && (rows === 1 || cellH >= ih * 0.7)) { best = Math.max(best, iw); break; }
+    }
+    IW = Math.floor(best);
+  }
+  function itemWidth() { return IW; }
+  function makeLetter(l) {
+    const el = document.createElement("button");
+    el.type = "button";
+    el.className = "item letter";
+    el.setAttribute("aria-label", "Letter" + (l.year ? " from " + l.year : "") + ", " + l.images.length + (l.images.length === 1 ? " page" : " pages") + ". Open.");
+    el.innerHTML = '<span class="letter-img"><img alt="" draggable="false"></span><span class="letter-info"></span>';
+    const img = el.querySelector("img");
+    const box = el.querySelector(".letter-img");
+    el.querySelector(".letter-info").textContent = l.year || "";
+    const set = k => { if (l.images[k]) img.src = photo(l.images[k]); };
+    set(0);
+    let sized = false;
+    img.addEventListener("load", () => {
+      if (!sized && img.naturalWidth) { box.style.aspectRatio = img.naturalWidth + " / " + img.naturalHeight; sized = true; keepInside(); }
+    });
+    let timer = null, k = 0;
+    const start = () => {
+      if (l.images.length < 2 || timer || dragging) return;
+      const step = () => { k = (k + 1) % l.images.length; set(k); };
+      step();
+      if (!reduceMotion) timer = setInterval(step, 900);
+    };
+    const stop = () => { clearInterval(timer); timer = null; k = 0; set(0); };
+    el.addEventListener("mouseenter", start);
+    el.addEventListener("mouseleave", stop);
+    el.addEventListener("focus", start);
+    el.addEventListener("blur", stop);
+    l.images.slice(1).forEach(n => { const p = new Image(); p.src = photo(n); });
+    return { id: "L-" + l.code, el, kind: "letter", letter: l, stop, open: () => openDetail(ALL.indexOf(l)) };
+  }
+  function makePhoto(name, i) {
+    const el = document.createElement("button");
+    el.type = "button";
+    el.className = "item snapshot";
+    el.setAttribute("aria-label", "Photo " + (i + 1) + ". Open.");
+    el.innerHTML = '<img alt="" draggable="false">';
+    const img = el.querySelector("img");
+    img.src = photo(name);
+    img.addEventListener("load", keepInside);
+    return { id: "P-" + name, el, kind: "photo", photo: name, stop: () => {}, open: () => openPhoto(name, i) };
+  }
+
+  // A repeatable "random" number for each item, so the first scatter is always the same.
+  function rand(seed) { let h = 2166136261; for (const c of seed) h = Math.imul(h ^ c.charCodeAt(0), 16777619); return ((h >>> 0) % 10000) / 10000; }
+
+  // Scatter: a loose grid with jitter, tilt and overlap, letters and photos interleaved, all inside the box.
+  function scatter() {
+    computeSize();
+    const W = pile.clientWidth, H = pile.clientHeight, iw = IW, ih = iw * 1.38 + 18;
+    const n = items.length;
+    let cols = Math.max(2, Math.min(n, Math.floor(W / (iw * 0.9))));
+    const rows = Math.ceil(n / cols);
+    const cellW = (W - iw) / Math.max(cols - 1, 1), cellH = rows > 1 ? (H - ih) / (rows - 1) : 0;
+    placed = {};
+    items.forEach((it, i) => {
+      const col = i % cols, row = Math.floor(i / cols);
+      const x = col * cellW + (rand(it.id + "x") - 0.5) * cellW * 0.35;
+      const y = row * cellH + (rand(it.id + "y") - 0.5) * Math.min(cellH, ih) * 0.3;
+      placed[it.id] = { x: clamp(x, 0, W - iw) / W, y: clamp(y, 0, H - ih) / H, r: (rand(it.id + "r") - 0.5) * 12, z: 1 + Math.floor(rand(it.id + "z") * n) };
+    });
+    apply();
+    save();
+  }
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  function apply() {
+    computeSize();
+    const W = pile.clientWidth, H = pile.clientHeight;
+    for (const it of items) {
+      const p = placed[it.id];
+      if (!p) continue;
+      it.el.style.width = IW * (it.kind === "photo" ? 1.05 : 1) + "px";
+      it.el.style.left = clamp(p.x * W, 0, W - IW) + "px";
+      it.el.style.top = clamp(p.y * H, 0, Math.max(0, H - it.el.offsetHeight)) + "px";
+      it.el.style.setProperty("--r", p.r + "deg");
+      it.el.style.zIndex = p.z;
+    }
+  }
+  function fitPile() { /* the box is a fixed size now: nothing to grow */ }
+  // Once images load and items get their real height, nudge anything poking out of the bottom back in.
+  let keepTimer = null;
+  function keepInside() {
+    clearTimeout(keepTimer);
+    keepTimer = setTimeout(() => {
+      const H = pile.clientHeight;
+      for (const it of items) if (it.el.offsetTop + it.el.offsetHeight > H) it.el.style.top = Math.max(0, H - it.el.offsetHeight) + "px";
+    }, 50);
+  }
+  function save() { try { localStorage.setItem(STORE, JSON.stringify(placed)); } catch (e) {} }
+  function load() { try { return JSON.parse(localStorage.getItem(STORE) || "null"); } catch (e) { return null; } }
+
+  // ---------- dragging: anything can be picked up; it lands on top ----------
+  let dragging = null;
+  const topZ = () => Math.max(1, ...Object.values(placed).map(p => p.z || 1));
+  function enableDrag(it) {
+    const el = it.el;
+    el.addEventListener("pointerdown", e => {
+      if (e.button !== 0) return;
+      const start = { x: e.clientX, y: e.clientY, left: el.offsetLeft, top: el.offsetTop };
+      let moved = false;
+      el.setPointerCapture(e.pointerId);
+      const move = ev => {
+        const dx = ev.clientX - start.x, dy = ev.clientY - start.y;
+        if (!moved && Math.hypot(dx, dy) < 5) return;
+        if (!moved) {
+          moved = true; dragging = el; it.stop();
+          el.classList.add("dragging");
+          placed[it.id].z = topZ() + 1;
+          el.style.zIndex = placed[it.id].z;
+        }
+        el.style.left = clamp(start.left + dx, 0, pile.clientWidth - el.offsetWidth) + "px";
+        el.style.top = clamp(start.top + dy, 0, pile.clientHeight - el.offsetHeight) + "px";
+      };
+      const up = () => {
+        el.removeEventListener("pointermove", move);
+        el.removeEventListener("pointerup", up);
+        el.removeEventListener("pointercancel", up);
+        if (moved) {
+          el.classList.remove("dragging");
+          dragging = null;
+          placed[it.id].x = el.offsetLeft / pile.clientWidth;
+          placed[it.id].y = el.offsetTop / pile.clientHeight;
+          save();
+          el.dataset.justDragged = "1";
+          setTimeout(() => delete el.dataset.justDragged, 0);
+        }
+      };
+      el.addEventListener("pointermove", move);
+      el.addEventListener("pointerup", up);
+      el.addEventListener("pointercancel", up);
+    });
+    el.addEventListener("click", e => {
+      if (el.dataset.justDragged) { e.preventDefault(); return; }
+      // Clicking also brings it to the top.
+      placed[it.id].z = topZ() + 1; el.style.zIndex = placed[it.id].z; save();
+      it.open();
+    });
+  }
+
+  // ---------- photo viewer ----------
+  const photoView = document.getElementById("photo-view");
+  function openPhoto(name, i) {
+    const img = document.getElementById("photo-big");
+    img.src = photo(name);
+    img.alt = "Photo " + (i + 1);
+    photoView.showModal();
+  }
+  document.getElementById("photo-close").onclick = () => photoView.close();
+  photoView.addEventListener("click", e => { if (e.target === photoView || e.target.id === "photo-big") photoView.close(); });
+
+  // ---------- detail ----------
+  const detail = document.getElementById("detail");
+  let openIndex = -1, page = 0;
+  const takes = {};
+  function showPage(k) {
+    const l = shown[openIndex];
+    page = k;
+    const img = document.getElementById("d-img");
+    img.hidden = false;
+    img.src = photo(l.images[k]);
+    img.alt = "Page " + (k + 1) + " of the letter from " + l.sender;
+    img.onerror = () => { img.hidden = true; };
+    const many = l.images.length > 1;
+    document.getElementById("d-page").textContent = many ? "Page " + (k + 1) + " of " + l.images.length : "";
+    const prev = document.getElementById("pg-prev"), next = document.getElementById("pg-next");
+    prev.hidden = next.hidden = !many;
+    prev.disabled = k === 0;
+    next.disabled = k === l.images.length - 1;
+    document.querySelectorAll("#d-dots i").forEach((d, i) => d.classList.toggle("on", i === k));
+  }
+  function diff(a, b) {
+    const n = a.length, m = b.length;
+    const key = w => w.toLowerCase().replace(/[’‘]/g, "'").replace(/[“”]/g, '"');
+    const L = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+    for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--)
+      L[i][j] = key(a[i]) === key(b[j]) ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+    const out = [];
+    const push = (op, x, y) => {
+      const last = out[out.length - 1];
+      if (last && last[0] === op) { if (x) last[1].push(x); if (y) last[2].push(y); }
+      else out.push([op, x ? [x] : [], y ? [y] : []]);
+    };
+    let i = 0, j = 0;
+    while (i < n && j < m) {
+      if (key(a[i]) === key(b[j])) { push("same", a[i], b[j]); i++; j++; }
+      else if (L[i + 1][j] >= L[i][j + 1]) { push("diff", a[i], null); i++; }
+      else { push("diff", null, b[j]); j++; }
+    }
+    while (i < n) push("diff", a[i++], null);
+    while (j < m) push("diff", null, b[j++]);
+    return out;
+  }
+  function renderModelReading(l) {
+    const box = document.getElementById("d-model");
+    const score = document.getElementById("d-score");
+    box.innerHTML = "";
+    if (!l.modelText) { score.textContent = "Qwen hasn’t read this letter yet. Run the read step in Terminal (see START HERE)."; return; }
+    const aTok = l.modelText.split(/(\s+)/), bWords = l.text.split(/\s+/).filter(Boolean);
+    const runs = diff(aTok.filter(t => t.trim()), bWords);
+    const same = runs.filter(r => r[0] === "same").reduce((t, r) => t + r[1].length, 0);
+    const fixes = runs.filter(r => r[0] === "diff").length;
+    const pct = Math.round(100 * same / Math.max(bWords.length, 1));
+    score.textContent = fixes
+      ? "Qwen read " + pct + "% of the words the same as the final transcript. " + fixes + (fixes === 1 ? " spot was" : " spots were") +
+        " corrected (highlighted): Qwen’s words are crossed out, then the correction."
+      : "This is exactly what Qwen read. Nothing has been corrected.";
+    let k = 0;
+    const space = () => { while (k < aTok.length && !aTok[k].trim()) box.append(aTok[k++]); };
+    for (const [op, aw, bw] of runs) {
+      if (op === "same") { for (let x = 0; x < aw.length; x++) { space(); box.append(aTok[k++]); } continue; }
+      space();
+      const wrap = document.createElement("span");
+      wrap.className = "fix";
+      if (aw.length) {
+        const del = document.createElement("del");
+        del.textContent = aw.join(" ");
+        del.title = "Qwen read this";
+        wrap.append(del);
+        k += aw.length * 2 - 1;
+      }
+      if (bw.length) {
+        const ins = document.createElement("ins");
+        ins.textContent = (aw.length ? " " : "") + bw.join(" ");
+        ins.title = "Corrected to this";
+        wrap.append(ins);
+      }
+      box.append(wrap);
+      if (!aw.length && k < aTok.length && aTok[k].trim()) box.append(" ");
+    }
+    while (k < aTok.length) box.append(aTok[k++]);
+  }
+  function openDetail(index) {
+    openIndex = index;
+    const l = shown[index];
+    document.getElementById("d-title").textContent = "Letter from " + l.sender;
+    const dots = document.getElementById("d-dots");
+    dots.innerHTML = l.images.length > 1 ? l.images.map(() => "<i></i>").join("") : "";
+    if (l.images.length) showPage(0);
+    const meta = document.getElementById("d-meta");
+    meta.innerHTML = "";
+    for (const [k, v] of [["Date", fmtDate(l.date) || "—"], ["Words", wordsOf(l.text).length || "—"], ["From", l.sender || "—"], ["To", l.recipient || "—"]]) {
+      const box = document.createElement("div");
+      const dt = document.createElement("dt"); dt.textContent = k;
+      const dd = document.createElement("dd"); dd.textContent = v;
+      box.append(dt, dd);
+      meta.append(box);
+    }
+    document.getElementById("d-text").textContent = l.text.trim() ? l.text : "Not read yet. Run the read step in Terminal (see START HERE).";
+    renderModelReading(l);
+    const take = document.getElementById("take");
+    if (takes[l.code]) renderTraced(takes[l.code], take, { letters: [l] }); else take.innerHTML = "";
+    document.getElementById("take-status").textContent = "";
+    document.getElementById("take-btn").hidden = !takes[l.code];
+    document.getElementById("drop-t").open = false;
+    document.getElementById("drop-a").open = false;
+    if (!detail.open) detail.showModal();
+    detail.querySelector(".bubble-in").scrollTop = 0;
+  }
+  // Opening "Analysis" writes it the first time.
+  document.getElementById("drop-a").addEventListener("toggle", e => {
+    const l = shown[openIndex];
+    if (DEMO) { document.querySelectorAll(".needs-model").forEach(x => x.hidden = true); return; }
+    if (e.target.open && l && !takes[l.code]) aboutMe();
+  });
+  async function aboutMe() {
+    const l = shown[openIndex];
+    const status = document.getElementById("take-status");
+    const btn = document.getElementById("take-btn");
+    if (!l.text.trim()) { status.textContent = "This letter hasn’t been read yet."; return; }
+    btn.disabled = true;
+    status.textContent = "Reading this letter…";
+    const me = YOUR_NAME || "the reader";
+    const system = "Read this letter, written to " + me + ". In 3 sentences and in your own words, tell " + me + " (call " + me +
+      " \"you\") what it shows about you: what was going on in your life and what you mean to the writer. " +
+      "Never use anyone's name, and don't mention dates. Mark the 2 or 3 most important phrases with *asterisks*.";
+    try {
+      const text = await askModel(system, "The letter:\n\n" + redacted(l), 0.4, 220);
+      takes[l.code] = text;
+      if (shown[openIndex] === l) { renderTraced(text, document.getElementById("take"), { letters: [l] }); btn.hidden = false; }
+      status.textContent = "";
+    } catch (err) { status.textContent = err.message; }
+    btn.disabled = false;
+  }
+  document.getElementById("take-btn").onclick = aboutMe;
+  document.getElementById("pg-prev").onclick = () => { if (page > 0) showPage(page - 1); };
+  document.getElementById("pg-next").onclick = () => { const l = shown[openIndex]; if (page < l.images.length - 1) showPage(page + 1); };
+  document.getElementById("close").onclick = () => detail.close();
+  detail.addEventListener("click", e => { if (e.target === detail) detail.close(); });
+  detail.addEventListener("keydown", e => {
+    const l = shown[openIndex];
+    if (!l || e.target.closest("input, textarea")) return;
+    if (e.key === "ArrowRight" && page < l.images.length - 1) { showPage(page + 1); e.preventDefault(); }
+    if (e.key === "ArrowLeft" && page > 0) { showPage(page - 1); e.preventDefault(); }
+  });
+
+  // ---------- the box: a full-screen cover you open (once per visit) ----------
+  (function () {
+    const box = document.getElementById("box");
+    box.setAttribute("aria-label", "Open " + (YOUR_NAME ? YOUR_NAME + "’s " : "your ") + "memory box");
+    // The box shows every time the page loads (refresh included), except when jumping straight to a letter.
+    let jumping = false;
+    try { jumping = !!sessionStorage.getItem("memorybox-open") || !!sessionStorage.getItem("memorybox-pulled"); sessionStorage.removeItem("memorybox-pulled"); } catch (e) {}
+    if (jumping) return;
+    box.hidden = false;
+    document.body.classList.add("closed");
+    const open = () => {
+      if (box.classList.contains("open")) return;
+      box.classList.add("open");
+      document.body.classList.remove("closed");
+      document.removeEventListener("keydown", onKey);
+      setTimeout(() => { box.hidden = true; }, 1300);
+    };
+    const onKey = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } };
+    box.addEventListener("click", open);
+    document.addEventListener("keydown", onKey);
+  })();
+
+  // ---------- start: letters and photos interleaved ----------
+  const letterItems = ALL.map(makeLetter);
+  const photoItems = PHOTOS.map(makePhoto);
+  const every = Math.max(1, Math.round(letterItems.length / Math.max(1, photoItems.length)));
+  let pi = 0;
+  letterItems.forEach((it, i) => {
+    items.push(it);
+    if ((i + 1) % every === 0 && pi < photoItems.length) items.push(photoItems[pi++]);
+  });
+  while (pi < photoItems.length) items.push(photoItems[pi++]);
+  for (const it of items) { pile.appendChild(it.el); enableDrag(it); }
+
+  const saved = load();
+  if (saved && items.every(it => saved[it.id])) { placed = saved; apply(); } else scatter();
+  let resizeTimer = null;
+  window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(apply, 80); });
+  // The refresh icon in the corner of the box spreads everything out again.
+  document.getElementById("reshuffle").onclick = scatter;
+
+  // Opened from a link on another page: show that letter.
+  (function () {
+    let code = null;
+    try { code = sessionStorage.getItem("memorybox-open"); sessionStorage.removeItem("memorybox-open"); } catch (e) {}
+    const at = code ? ALL.findIndex(l => l.code === code) : -1;
+    if (at >= 0) openDetail(at);
+  })();
+</script>
+</body>
+</html>
